@@ -1,0 +1,334 @@
+#!/usr/bin/env bash
+# zoho — CLI wrapper for Zoho CRM + Projects APIs
+# Handles token refresh, caching, and common operations.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+SKILL_DIR="$(dirname "$SCRIPT_DIR")"
+ENV_FILE="${SKILL_DIR}/.env"
+TOKEN_CACHE="${SKILL_DIR}/.token_cache"
+
+# ── Load env ──────────────────────────────────────────────────────────
+if [[ -f "$ENV_FILE" ]]; then
+  set -a; source "$ENV_FILE"; set +a
+fi
+
+ZOHO_CRM_DOMAIN="${ZOHO_CRM_DOMAIN:-https://www.zohoapis.com}"
+ZOHO_PROJECTS_DOMAIN="${ZOHO_PROJECTS_DOMAIN:-https://projectsapi.zoho.com/restapi}"
+ZOHO_MEETING_DOMAIN="${ZOHO_MEETING_DOMAIN:-https://meeting.zoho.com}"
+ZOHO_MEETING_ORG_ID="${ZOHO_MEETING_ORG_ID:-}"
+ZOHO_ACCOUNTS_URL="${ZOHO_ACCOUNTS_URL:-https://accounts.zoho.com}"
+
+# ── Helpers ───────────────────────────────────────────────────────────
+die()  { echo "ERROR: $*" >&2; exit 1; }
+info() { echo ":: $*" >&2; }
+
+check_creds() {
+  [[ -n "${ZOHO_CLIENT_ID:-}" ]]     || die "ZOHO_CLIENT_ID not set"
+  [[ -n "${ZOHO_CLIENT_SECRET:-}" ]] || die "ZOHO_CLIENT_SECRET not set"
+  [[ -n "${ZOHO_REFRESH_TOKEN:-}" ]] || die "ZOHO_REFRESH_TOKEN not set"
+}
+
+# ── Token management ─────────────────────────────────────────────────
+get_access_token() {
+  # Check cache (tokens valid for ~55 min, we cache for 50)
+  if [[ -f "$TOKEN_CACHE" ]]; then
+    local cached_time cached_token
+    cached_time=$(head -1 "$TOKEN_CACHE")
+    cached_token=$(tail -1 "$TOKEN_CACHE")
+    local now
+    now=$(date +%s)
+    local age=$(( now - cached_time ))
+    if (( age < 3000 )); then
+      echo "$cached_token"
+      return
+    fi
+  fi
+
+  check_creds
+
+  local response
+  response=$(curl -s -X POST "${ZOHO_ACCOUNTS_URL}/oauth/v2/token" \
+    -d "refresh_token=${ZOHO_REFRESH_TOKEN}" \
+    -d "client_id=${ZOHO_CLIENT_ID}" \
+    -d "client_secret=${ZOHO_CLIENT_SECRET}" \
+    -d "grant_type=refresh_token")
+
+  local token
+  token=$(echo "$response" | jq -r '.access_token // empty')
+  [[ -n "$token" ]] || die "Token refresh failed: $response"
+
+  # Cache it
+  echo "$(date +%s)" > "$TOKEN_CACHE"
+  echo "$token" >> "$TOKEN_CACHE"
+  chmod 600 "$TOKEN_CACHE"
+
+  echo "$token"
+}
+
+api() {
+  local method="$1" url="$2"
+  shift 2
+  local token
+  token=$(get_access_token)
+  curl -s -X "$method" "$url" \
+    -H "Authorization: Zoho-oauthtoken $token" \
+    -H "Content-Type: application/json" \
+    "$@"
+}
+
+api_form() {
+  local method="$1" url="$2"
+  shift 2
+  local token
+  token=$(get_access_token)
+  curl -s -X "$method" "$url" \
+    -H "Authorization: Zoho-oauthtoken $token" \
+    -H "Content-Type: application/x-www-form-urlencoded" \
+    "$@"
+}
+
+# ── CRM helpers ──────────────────────────────────────────────────────
+crm_base="${ZOHO_CRM_DOMAIN}/crm/v7"
+
+crm_list() {
+  local module="$1"; shift
+  local params=""
+  [[ $# -gt 0 ]] && params="?$1"
+  api GET "${crm_base}/${module}${params}"
+}
+
+crm_get() {
+  local module="$1" id="$2"
+  api GET "${crm_base}/${module}/${id}"
+}
+
+crm_search() {
+  local module="$1" criteria="$2"
+  api GET "${crm_base}/${module}/search?criteria=${criteria}"
+}
+
+crm_create() {
+  local module="$1" json="$2"
+  api POST "${crm_base}/${module}" -d "$json"
+}
+
+crm_update() {
+  local module="$1" id="$2" json="$3"
+  api PUT "${crm_base}/${module}/${id}" -d "$json"
+}
+
+crm_delete() {
+  local module="$1" id="$2"
+  api DELETE "${crm_base}/${module}/${id}"
+}
+
+# ── Projects helpers ─────────────────────────────────────────────────
+proj_base() {
+  [[ -n "${ZOHO_ORG_ID:-}" ]] || die "ZOHO_ORG_ID not set (needed for Projects)"
+  echo "${ZOHO_PROJECTS_DOMAIN}/portal/${ZOHO_ORG_ID}"
+}
+
+proj_list_projects() {
+  api GET "$(proj_base)/projects/"
+}
+
+proj_get_project() {
+  local id="$1"
+  api GET "$(proj_base)/projects/${id}/"
+}
+
+proj_list_tasks() {
+  local project_id="$1"; shift
+  local params=""
+  [[ $# -gt 0 ]] && params="?$1"
+  api GET "$(proj_base)/projects/${project_id}/tasks/${params}"
+}
+
+proj_create_task() {
+  local project_id="$1" form_data="$2"
+  api_form POST "$(proj_base)/projects/${project_id}/tasks/" -d "$form_data"
+}
+
+proj_update_task() {
+  local project_id="$1" task_id="$2" form_data="$3"
+  api_form POST "$(proj_base)/projects/${project_id}/tasks/${task_id}/" -d "$form_data"
+}
+
+proj_list_milestones() {
+  local project_id="$1"
+  api GET "$(proj_base)/projects/${project_id}/milestones/"
+}
+
+proj_list_tasklists() {
+  local project_id="$1"
+  api GET "$(proj_base)/projects/${project_id}/tasklists/"
+}
+
+proj_list_bugs() {
+  local project_id="$1"
+  api GET "$(proj_base)/projects/${project_id}/bugs/"
+}
+
+proj_list_timelogs() {
+  local project_id="$1"
+  api GET "$(proj_base)/projects/${project_id}/logs/"
+}
+
+# ── Meeting helpers ───────────────────────────────────────────────────
+meeting_base() {
+  [[ -n "${ZOHO_MEETING_ORG_ID:-}" ]] || die "ZOHO_MEETING_ORG_ID not set (needed for Meeting API)"
+  echo "${ZOHO_MEETING_DOMAIN}/meeting/api/v2/${ZOHO_MEETING_ORG_ID}"
+}
+
+meeting_list_recordings() {
+  api GET "$(meeting_base)/recordings.json"
+}
+
+meeting_download_recording() {
+  local url="$1" output="${2:--}"
+  local token
+  token=$(get_access_token)
+  if [[ "$output" == "-" ]]; then
+    curl -s -L -H "Authorization: Zoho-oauthtoken $token" "$url"
+  else
+    curl -s -L -o "$output" -w "%{http_code}" -H "Authorization: Zoho-oauthtoken $token" "$url"
+  fi
+}
+
+meeting_list_meetings() {
+  local params=""
+  [[ $# -gt 0 ]] && params="?$1"
+  api GET "$(meeting_base)/sessions.json${params}"
+}
+
+meeting_get_meeting() {
+  local meeting_key="$1"
+  api GET "$(meeting_base)/${meeting_key}.json"
+}
+
+# ── Raw API call ─────────────────────────────────────────────────────
+# Usage: raw <METHOD> <full_url_or_path> [curl_args...]
+# If path starts with /crm → uses CRM domain; /portal or /restapi → Projects domain
+raw_api() {
+  local method="$1" path="$2"
+  shift 2
+  if [[ "$path" == http* ]]; then
+    api "$method" "$path" "$@"
+  elif [[ "$path" == /crm* ]]; then
+    api "$method" "${ZOHO_CRM_DOMAIN}${path}" "$@"
+  elif [[ "$path" == /meeting* ]]; then
+    api "$method" "${ZOHO_MEETING_DOMAIN}${path}" "$@"
+  else
+    api "$method" "${ZOHO_PROJECTS_DOMAIN}${path}" "$@"
+  fi
+}
+
+# ── CLI dispatch ─────────────────────────────────────────────────────
+usage() {
+  cat <<'EOF'
+zoho — Zoho CRM + Projects + Meeting CLI
+
+USAGE:
+  zoho <command> [args...]
+
+TOKEN:
+  token                          Print current access token (refreshes if needed)
+
+CRM:
+  crm list <Module> [params]     List records (e.g., Deals, Contacts, Leads)
+  crm get <Module> <id>          Get a single record
+  crm search <Module> <criteria> Search records (e.g., "(Deal_Name:contains:Acme)")
+  crm create <Module> <json>     Create record(s) — JSON body
+  crm update <Module> <id> <json> Update a record
+  crm delete <Module> <id>       Delete a record
+
+PROJECTS:
+  proj list                      List all projects
+  proj get <project_id>          Get project details
+  proj tasks <project_id> [params] List tasks in a project
+  proj create-task <project_id> <form_data>  Create task (URL-encoded form)
+  proj update-task <project_id> <task_id> <form_data>  Update task
+  proj milestones <project_id>   List milestones
+  proj tasklists <project_id>    List task lists
+  proj bugs <project_id>         List bugs
+  proj timelogs <project_id>     List time logs
+
+MEETING:
+  meeting recordings             List all meeting recordings
+  meeting download <url> [file]  Download a recording (url from recordings list)
+  meeting list [params]          List meetings/sessions
+  meeting get <meeting_key>      Get meeting details
+
+RAW:
+  raw <METHOD> <path> [curl_args...]   Raw API call (/crm, /meeting, or full URL)
+
+EXAMPLES:
+  zoho token
+  zoho crm list Deals "page=1&per_page=5"
+  zoho crm search Deals "(Stage:equals:Closed Won)"
+  zoho crm create Contacts '{"data":[{"Last_Name":"Smith","Email":"j@co.com"}]}'
+  zoho proj list
+  zoho proj tasks 12345678
+  zoho proj create-task 12345678 "name=Fix+bug&priority=High"
+  zoho meeting recordings
+  zoho meeting recordings | jq '[.recordings[] | {topic, sDate, durationInMins}]'
+  zoho meeting download "https://files-accl.zohopublic.com/..." recording.mp4
+  zoho raw GET /crm/v7/settings/fields?module=Deals
+EOF
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+  token)
+    get_access_token
+    ;;
+  crm)
+    sub="${1:-}"; shift || die "crm needs a subcommand (list|get|search|create|update|delete)"
+    case "$sub" in
+      list)    crm_list "$@" ;;
+      get)     crm_get "$@" ;;
+      search)  crm_search "$@" ;;
+      create)  crm_create "$@" ;;
+      update)  crm_update "$@" ;;
+      delete)  crm_delete "$@" ;;
+      *)       die "Unknown crm subcommand: $sub" ;;
+    esac
+    ;;
+  meeting)
+    sub="${1:-}"; shift || die "meeting needs a subcommand (recordings|download|list|get)"
+    case "$sub" in
+      recordings)    meeting_list_recordings ;;
+      download)      meeting_download_recording "$@" ;;
+      list)          meeting_list_meetings "$@" ;;
+      get)           meeting_get_meeting "$@" ;;
+      *)             die "Unknown meeting subcommand: $sub" ;;
+    esac
+    ;;
+  proj)
+    sub="${1:-}"; shift || die "proj needs a subcommand"
+    case "$sub" in
+      list)          proj_list_projects ;;
+      get)           proj_get_project "$@" ;;
+      tasks)         proj_list_tasks "$@" ;;
+      create-task)   proj_create_task "$@" ;;
+      update-task)   proj_update_task "$@" ;;
+      milestones)    proj_list_milestones "$@" ;;
+      tasklists)     proj_list_tasklists "$@" ;;
+      bugs)          proj_list_bugs "$@" ;;
+      timelogs)      proj_list_timelogs "$@" ;;
+      *)             die "Unknown proj subcommand: $sub" ;;
+    esac
+    ;;
+  raw)
+    raw_api "$@"
+    ;;
+  help|--help|-h)
+    usage
+    ;;
+  *)
+    die "Unknown command: $cmd (try 'zoho help')"
+    ;;
+esac
